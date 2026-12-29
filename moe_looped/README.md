@@ -11,6 +11,8 @@ Variante experimental del baseline: Transformer causal de 12 capas con atención
 - `escala[k]` y `sesgo[k]`: vectores de 768 por pasada; `alpha[k]`: escalar por pasada inicializado a 1,0. Pesos del router, compartido y expertos compartidos entre las dos pasadas y entre capas no.
 - Pérdida auxiliar de balanceo: `0,001 × suma(balance)` sobre las 16 llamadas al router (8 capas × 2 pasadas).
 - Embedding compartido entrada/salida `16.384 × 768`; contexto 1.000; RoPE θ = 10.000; RMSNorm eps = 1e-6; QK-Norm RMSNorm por cabeza sobre Q y K antes de RoPE.
+- Inicialización residual: las salidas de `proj`, `down` y expertos usan `N(0, 0.02 / sqrt(2 × 20))` con `20 = 12` bloques + `8` segundas pasadas MoE (std ≈ 0,00316); Q/K/V y el resto usan `N(0, 0.02)`.
+- Logging: `log.jsonl` guarda `perdida`, `aux_balanceo` (media de la suma de balanceo) y `expertos` (fracción de tokens por experto); `resumen.json` guarda los FLOPs de la etapa completa y los de la ejecución parcial si la hay.
 
 ## Parámetros y FLOPs
 
@@ -25,7 +27,7 @@ Variante experimental del baseline: Transformer causal de 12 capas con atención
 | Total estimado | 2,899055 × 10¹⁷ (96,64 %) |
 | Margen frente a `3 × 10¹⁷` | 1,009448 × 10¹⁶ (3,36 %) |
 
-El entrenador calcula el presupuesto antes del primer paso y aborta si `flops_total` supera `3 × 10¹⁷`.
+El entrenador calcula el presupuesto de la **etapa completa** antes del primer paso (incluso con `--pasos` corto) y aborta si supera el límite de la etapa: `3 × 10¹⁷` en minigolfo y `1,2 × 10¹⁸` en golfo. El golfo de esta arquitectura suma `1,159696 × 10¹⁸` FLOPs estimados (margen ~3,36 %).
 
 ## Entorno
 
@@ -70,4 +72,11 @@ lm_eval --model hf \
 python evals/bpb_heldout/tools/bpb_ponderado.py resultados/eval/moe-loop/ck_100
 ```
 
-Para una prueba de carga, añade `--limit 2` y usa otra carpeta de salida; el agregador oficial rechaza `--limit` y recuentos incompletos. Repite con `ck_010`, `ck_025`, `ck_050`, `ck_075` y `ck_100`. La métrica principal es el BPB ponderado `0,40×ES + 0,20×CA + 0,20×GL + 0,20×EU`; COPA e IberoBench son opcionales y no entran en la métrica principal.
+Para una prueba de carga, añade `--limit 2` y usa otra carpeta de salida; el agregador oficial rechaza `--limit` y recuentos incompletos. El modelo requiere `--batch_size 1` (no admite relleno a la izquierda) y `trust_remote_code=True`; si usas el evaluador automático de los cinco checkpoints, p. ej.:
+
+```bash
+python evals/bpb_heldout/tools/evaluar_ejecucion.py resultados/moe_looped/minigolfo/moe-loop-gqa2-e4-d800-s101 \
+  --salida resultados/eval-moe-loop --model-args-extra trust_remote_code=True --batch-size 1
+```
+
+Repite con `ck_010`, `ck_025`, `ck_050`, `ck_075` y `ck_100`. La métrica principal es el BPB ponderado `0,40×ES + 0,20×CA + 0,20×GL + 0,20×EU`; COPA e IberoBench son opcionales y no entran en la métrica principal.

@@ -115,6 +115,7 @@ class MoEBlock(nn.Module):
             GELUMLP(width, config.moe_intermediate_size)
             for _ in range(config.num_experts)
         )
+        self._use_grouped = True
 
     def _route(self, h):
         b, t, c = h.shape
@@ -123,9 +124,10 @@ class MoEBlock(nn.Module):
         probs = scores.softmax(-1)
         top_p, top_i = probs.max(-1)
         onehot = F.one_hot(top_i, num_classes=self.config.num_experts).to(probs.dtype)
-        balance = (probs.mean(0) * onehot.mean(0) * self.config.num_experts).sum()
+        frac = onehot.mean(0)
+        balance = (probs.mean(0) * frac * self.config.num_experts).sum()
         shared = self.shared(flat)
-        if flat.is_cuda and flat.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+        if self._use_grouped and flat.is_cuda and flat.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
             order = top_i.argsort()
             load = torch.bincount(top_i, minlength=self.config.num_experts)
             offsets = load.cumsum(0, dtype=torch.int32)
@@ -145,20 +147,22 @@ class MoEBlock(nn.Module):
                 if idx.numel():
                     y = expert(flat[idx]) * top_p[idx].to(flat.dtype).unsqueeze(-1)
                     out = out.index_add(0, idx, y.to(out.dtype))
-        return out.view(b, t, c), balance
+        return out.view(b, t, c), balance, frac
 
     def forward(self, x, cos, sin):
         x = x + self.attn(self.ln1(x), cos, sin)
         balance = torch.zeros((), device=x.device, dtype=torch.float32)
+        frac = torch.zeros(self.config.num_experts, device=x.device, dtype=torch.float32)
         for k in range(self.loops):
             ln_x = self.ln_moe(x)
             escala = (1.0 + self.escala[k]).to(ln_x.dtype)
             sesgo = self.sesgo[k].to(ln_x.dtype)
             h = ln_x * escala + sesgo
-            moe, b = self._route(h)
+            moe, b, f = self._route(h)
             balance = balance + b
+            frac = frac + f.float()
             x = x + self.alpha[k].to(moe.dtype) * moe
-        return x, balance
+        return x, balance, frac
 
 
 class MoELoopedConfig(PretrainedConfig):
@@ -247,14 +251,14 @@ class MoELoopedLM(nn.Module):
         scale = 0.02 / (2 * n_passes) ** 0.5
         with torch.no_grad():
             for name, p in self.named_parameters():
-                if name.endswith(("proj.weight", "down.weight")):
+                if name.endswith((".proj.weight", ".down.weight")):
                     nn.init.normal_(p, 0.0, scale)
             for block in self.central:
                 block.alpha.fill_(1.0)
                 block.escala.zero_()
                 block.sesgo.zero_()
 
-    def forward(self, idx):
+    def forward(self, idx, return_stats=False):
         t = idx.shape[1]
         x = self.emb(idx)
         if x.device.type != "meta" and torch.is_autocast_enabled(x.device.type):
@@ -262,14 +266,20 @@ class MoELoopedLM(nn.Module):
         cos = self.cos[:t].unsqueeze(0).unsqueeze(0)
         sin = self.sin[:t].unsqueeze(0).unsqueeze(0)
         aux = torch.zeros((), device=x.device, dtype=torch.float32)
+        frac = torch.zeros(self.config.num_experts, device=x.device, dtype=torch.float32)
         for block in self.pre:
             x = block(x, cos, sin)
         for block in self.central:
-            x, b = block(x, cos, sin)
+            x, b, f = block(x, cos, sin)
             aux = aux + b
+            frac = frac + f.float()
         for block in self.post:
             x = block(x, cos, sin)
-        return F.linear(self.ln(x), self.emb.weight), aux
+        logits = F.linear(self.ln(x), self.emb.weight)
+        if not return_stats:
+            return logits, aux
+        calls = self.config.moe_layers * self.config.loops
+        return logits, aux, frac / calls
 
 
 def parameter_counts(net):

@@ -43,6 +43,10 @@ VOCAB, CTX, BATCH, SEED = 16384, 1000, 128, 101
 LR, BETAS, WEIGHT_DECAY, CLIP, WARMUP, FLOOR = 6e-4, (0.9, 0.95), 0.1, 1.0, 0.02, 0.1
 CHECKPOINTS = (0.10, 0.25, 0.50, 0.75, 1.00)
 VARIANTE = "moe-loop-gqa2-e4-d800"
+STAGE_BUDGETS = {
+    "minigolfo": 300_000_000_000_000_000,
+    "golfo": 1_200_000_000_000_000_000,
+}
 
 
 def architecture():
@@ -70,6 +74,24 @@ def architecture():
 
 def build_config():
     return MoELoopedConfig(**architecture())
+
+
+def stage_tokens(etapa):
+    return (STAGES[etapa]["tokens"] // (BATCH * CTX)) * (BATCH * CTX)
+
+
+def budget_report(executed_params, etapa):
+    """Auditoría de FLOPs de la etapa completa, independiente de --pasos."""
+    a = architecture()
+    return flops_report(
+        executed_params,
+        stage_tokens(etapa),
+        layers=a["num_hidden_layers"],
+        heads=a["num_attention_heads"],
+        head_dim=a["head_dim"],
+        context=CTX,
+        budget=STAGE_BUDGETS[etapa],
+    )
 
 
 def load_rows(stage):
@@ -100,8 +122,12 @@ def lr_at(step, total):
 
 
 def build_optimizer(net):
-    decay = [p for p in net.parameters() if p.dim() >= 2]
-    rest = [p for p in net.parameters() if p.dim() < 2]
+    decay, rest = [], []
+    for name, p in net.named_parameters():
+        if p.dim() >= 2 and not name.endswith(("escala", "sesgo")):
+            decay.append(p)
+        else:
+            rest.append(p)
     return torch.optim.AdamW(
         [
             {"params": decay, "weight_decay": WEIGHT_DECAY},
@@ -158,6 +184,7 @@ def run_config(args, world):
         "microbatch": args.microbatch,
         "gpus": world,
         "compile": not args.no_compile,
+        "presupuesto_flops": STAGE_BUDGETS[args.etapa],
         "lr": LR,
         "betas": BETAS,
         "weight_decay": WEIGHT_DECAY,
@@ -198,17 +225,18 @@ def main():
     if world > 1:
         dist.init_process_group("nccl")
     main_rank = local == 0
-    rows = load_rows(args.etapa)
-    assert len(rows) >= total * BATCH
 
     torch.manual_seed(args.semilla)
     torch.set_float32_matmul_precision("high")
     net = MoELoopedLM(build_config()).cuda()
     counts = parameter_counts(net)
-    report = flops_report(counts["executed"], total * BATCH * CTX)
-    assert_budget(report)
+    gate = budget_report(counts["executed"], args.etapa)
+    assert_budget(gate)
     if main_rank:
-        print(json.dumps({"parametros": counts, "flops": report}, indent=1), flush=True)
+        print(json.dumps({"parametros": counts, "flops": gate}, indent=1), flush=True)
+
+    rows = load_rows(args.etapa)
+    assert len(rows) >= total * BATCH
 
     ddp = torch.nn.parallel.DistributedDataParallel(net, device_ids=[local]) if world > 1 else None
     forward = ddp or net
@@ -228,7 +256,13 @@ def main():
     cuts = {round(total * f): round(f * 100) for f in CHECKPOINTS}
     log = open(out / "log.jsonl" if main_rank else os.devnull, "a")
     t0 = mark = time.time()
-    window, steps_in_window = torch.zeros((), device="cuda"), 0
+    num_experts = build_config().num_experts
+    window = torch.zeros((), device="cuda")
+    aux_window = torch.zeros((), device="cuda")
+    frac_window = torch.zeros(num_experts, device="cuda")
+    steps_in_window = 0
+    last_aux = None
+    last_frac = None
 
     for step in range(start, total):
         batch = torch.from_numpy(rows[step * BATCH : (step + 1) * BATCH].astype(np.int64))
@@ -241,34 +275,48 @@ def main():
             sync = ddp.no_sync() if ddp is not None and i < len(chunks) - 1 else contextlib.nullcontext()
             with sync:
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    logits, aux = forward(chunk[:, :-1])
+                    logits, aux, frac = forward(chunk[:, :-1], return_stats=True)
                     ce = F.cross_entropy(logits.float().flatten(0, 1), chunk[:, 1:].flatten())
                     loss = ce + 0.001 * aux
                 (loss * len(chunk) / len(batch) * world).backward()
             window += ce.detach() * len(chunk) / len(batch)
+            aux_window += aux.detach() * len(chunk) / len(batch)
+            frac_window += frac.detach() * len(chunk) / len(batch)
         torch.nn.utils.clip_grad_norm_(net.parameters(), CLIP)
         opt.step()
 
         done, steps_in_window = step + 1, steps_in_window + 1
         if done % 25 == 0 or done == total:
             mean = window.clone()
+            aux_mean = aux_window.clone()
+            frac_mean = frac_window.clone()
             if world > 1:
                 dist.all_reduce(mean)
+                dist.all_reduce(aux_mean)
+                dist.all_reduce(frac_mean)
             mean = mean.item() / steps_in_window
-            if not math.isfinite(mean):
+            aux_mean = aux_mean.item() / steps_in_window
+            frac_mean = (frac_mean / steps_in_window).cpu().tolist()
+            if not (math.isfinite(mean) and math.isfinite(aux_mean)):
                 raise RuntimeError(f"pérdida no finita en el paso {done}")
             tps = steps_in_window * BATCH * CTX / (time.time() - mark)
             line = {
                 "paso": done,
                 "tokens": done * BATCH * CTX,
                 "perdida": round(mean, 4),
+                "aux_balanceo": round(aux_mean, 4),
+                "expertos": [round(x, 3) for x in frac_mean],
                 "lr": lr_at(step, total),
                 "tokens_por_s": round(tps),
             }
             if main_rank:
                 print(json.dumps(line), file=log, flush=True)
                 print(line, flush=True)
-            window, steps_in_window, mark = torch.zeros((), device="cuda"), 0, time.time()
+            last_aux, last_frac = aux_mean, frac_mean
+            window = torch.zeros((), device="cuda")
+            aux_window = torch.zeros((), device="cuda")
+            frac_window = torch.zeros(num_experts, device="cuda")
+            steps_in_window, mark = 0, time.time()
         if done in cuts and main_rank:
             save_hf(net, out / f"ck_{cuts[done]:03d}")
             tmp = resume.with_name("resume.tmp.pt")
@@ -289,6 +337,16 @@ def main():
     if main_rank:
         seconds = elapsed + time.time() - t0
         tokens = total * BATCH * CTX
+        a = architecture()
+        run_report = flops_report(
+            counts["executed"],
+            tokens,
+            layers=a["num_hidden_layers"],
+            heads=a["num_attention_heads"],
+            head_dim=a["head_dim"],
+            context=CTX,
+            budget=STAGE_BUDGETS[args.etapa],
+        )
         summary = {
             "etapa": args.etapa,
             "variante": args.variante,
@@ -298,10 +356,16 @@ def main():
             "parametros_activos": counts["active_unique"],
             "parametros_ejecutados": counts["executed"],
             "tokens": tokens,
-            "flops_6nd": report["flops_6nd"],
-            "flops_attention": report["flops_attention"],
-            "flops_total": report["flops_total"],
-            "presupuesto_flops": report["budget"],
+            "flops_6nd": run_report["flops_6nd"],
+            "flops_attention": run_report["flops_attention"],
+            "flops_total": run_report["flops_total"],
+            "margen_flops": run_report["margin"],
+            "presupuesto_flops": STAGE_BUDGETS[args.etapa],
+            "flops_etapa_6nd": gate["flops_6nd"],
+            "flops_etapa_total": gate["flops_total"],
+            "margen_flops_etapa": gate["margin"],
+            "aux_balanceo_final": round(last_aux, 4) if last_aux is not None else None,
+            "expertos_final": [round(x, 3) for x in last_frac] if last_frac is not None else None,
             "gpus": world,
             "gpu": torch.cuda.get_device_name(),
             "segundos": round(seconds),
