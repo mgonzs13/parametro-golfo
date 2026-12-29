@@ -17,6 +17,7 @@ from moe_looped.model import (  # noqa: E402
     MoELoopedLM,
     parameter_counts,
 )
+from moe_looped.train import load_resume, parse_args, run_config  # noqa: E402
 
 
 def small_config():
@@ -86,6 +87,32 @@ class ExportTest(unittest.TestCase):
             torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
             self.assertTrue((Path(d) / "modeling_moe_looped.py").exists())
             self.assertTrue((Path(d) / "tokenizer.json").exists())
+
+
+class TrainTest(unittest.TestCase):
+    def test_rutas_y_reanudacion(self):
+        base = ROOT / "resultados/moe_looped"
+        self.assertEqual(parse_args([]).salida, base / "minigolfo/moe-loop-gqa2-e4-d800-s101")
+        self.assertEqual(
+            parse_args(["--etapa", "golfo"]).salida,
+            base / "golfo/moe-loop-gqa2-e4-d800-s101",
+        )
+        args = parse_args(["--variante", "prueba", "--semilla", "102", "--pasos", "40"])
+        self.assertEqual(args.salida, base / "minigolfo/prueba-s102-p40")
+
+    def test_config_incompatible(self):
+        args = parse_args(["--pasos", "40"])
+        cfg = run_config(args, 1)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "resume.pt"
+            torch.save(
+                {"config": cfg, "total": 40, "step": 10, "elapsed": 0.5, "model": {}, "opt": {}},
+                p,
+            )
+            with self.assertRaisesRegex(ValueError, "microbatch"):
+                load_resume(p, {**cfg, "microbatch": 4}, 40)
+            with self.assertRaisesRegex(ValueError, "modelo_sha256"):
+                load_resume(p, {**cfg, "modelo_sha256": "otro"}, 40)
 
 
 class FlopsTest(unittest.TestCase):
