@@ -1,13 +1,16 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 import torch
+from transformers import AutoModelForCausalLM
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from moe_looped.export import save_hf  # noqa: E402
 from moe_looped.flops import assert_budget, flops_report  # noqa: E402
 from moe_looped.model import (  # noqa: E402
     MoELoopedConfig,
@@ -68,6 +71,21 @@ class ModeloTest(unittest.TestCase):
         routers = [p for n, p in net.named_parameters() if "router" in n]
         self.assertEqual(len(routers), 2 * 2)  # 2 capas MoE, 2 pesos (weight/bias)
         self.assertTrue(all(p.grad is not None and p.grad.abs().sum() > 0 for p in routers))
+
+
+class ExportTest(unittest.TestCase):
+    def test_export_roundtrip(self):
+        net = MoELoopedLM(small_config()).eval()
+        with tempfile.TemporaryDirectory() as d:
+            save_hf(net, Path(d))
+            loaded = AutoModelForCausalLM.from_pretrained(d, trust_remote_code=True).eval()
+            idx = torch.randint(0, 64, (1, 8))
+            with torch.no_grad():
+                want, _ = net(idx)
+                got = loaded(idx).logits
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+            self.assertTrue((Path(d) / "modeling_moe_looped.py").exists())
+            self.assertTrue((Path(d) / "tokenizer.json").exists())
 
 
 class FlopsTest(unittest.TestCase):
