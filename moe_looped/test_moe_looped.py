@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from moe_looped.flops import assert_budget, flops_report  # noqa: E402
 from moe_looped.model import (  # noqa: E402
     MoELoopedConfig,
     MoELoopedLM,
@@ -67,6 +68,21 @@ class ModeloTest(unittest.TestCase):
         routers = [p for n, p in net.named_parameters() if "router" in n]
         self.assertEqual(len(routers), 2 * 2)  # 2 capas MoE, 2 pesos (weight/bias)
         self.assertTrue(all(p.grad is not None and p.grad.abs().sum() > 0 for p in routers))
+
+
+class FlopsTest(unittest.TestCase):
+    def test_flops_minigolfo(self):
+        r = flops_report(87416144, 3906 * 128 * 1000)
+        self.assertEqual(r["flops_6nd"], 262231648100352000)
+        self.assertEqual(r["flops_attention"], 27673876758528000)
+        self.assertEqual(r["flops_total"], 289905524858880000)
+        self.assertEqual(r["margin"], 10094475141120000)
+        self.assertTrue(r["ok"])
+
+    def test_puerta_presupuesto(self):
+        r = flops_report(200_000_000, 3906 * 128 * 1000)
+        with self.assertRaisesRegex(ValueError, "presupuesto de FLOPs"):
+            assert_budget(r)
 
 
 if __name__ == "__main__":
