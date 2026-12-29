@@ -1,0 +1,73 @@
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from moe_looped.model import (  # noqa: E402
+    MoELoopedConfig,
+    MoELoopedLM,
+    parameter_counts,
+)
+
+
+def small_config():
+    return MoELoopedConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_hidden_layers=4,
+        intermediate_size=64,
+        moe_intermediate_size=48,
+        num_experts=3,
+        dense_pre=1,
+        moe_layers=2,
+        dense_post=1,
+        loops=2,
+        max_position_embeddings=16,
+    )
+
+
+class ModeloTest(unittest.TestCase):
+    def test_parametros_exactos(self):
+        torch.manual_seed(0)
+        with torch.device("meta"):
+            net = MoELoopedLM(MoELoopedConfig())
+        self.assertEqual(
+            parameter_counts(net),
+            {"total": 97215792, "active_unique": 67724592, "executed": 87416144},
+        )
+
+    def test_forma_y_auxiliar(self):
+        net = MoELoopedLM(small_config())
+        logits, aux = net(torch.randint(0, 64, (2, 8)))
+        self.assertEqual(tuple(logits.shape), (2, 8, 64))
+        self.assertTrue(torch.isfinite(aux))
+
+    def test_causalidad(self):
+        net = MoELoopedLM(small_config()).eval()
+        a = torch.randint(0, 64, (1, 8))
+        b = a.clone()
+        b[:, 5:] = (b[:, 5:] + 1) % 64
+        with torch.no_grad():
+            la, _ = net(a)
+            lb, _ = net(b)
+        torch.testing.assert_close(la[:, :5], lb[:, :5])
+
+    def test_gradiente_del_router(self):
+        net = MoELoopedLM(small_config())
+        logits, aux = net(torch.randint(0, 64, (2, 8)))
+        (logits.float().mean() + aux).backward()
+        routers = [p for n, p in net.named_parameters() if "router" in n]
+        self.assertEqual(len(routers), 2 * 2)  # 2 capas MoE, 2 pesos (weight/bias)
+        self.assertTrue(all(p.grad is not None and p.grad.abs().sum() > 0 for p in routers))
+
+
+if __name__ == "__main__":
+    unittest.main()
