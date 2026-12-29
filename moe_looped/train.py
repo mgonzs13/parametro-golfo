@@ -14,8 +14,13 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -28,7 +33,6 @@ from moe_looped.export import save_hf
 from moe_looped.flops import assert_budget, flops_report
 from moe_looped.model import MoELoopedConfig, MoELoopedLM, parameter_counts
 
-ROOT = Path(__file__).resolve().parents[1]
 DATASET = "rubenfb23/parametro-golfo-train"
 REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
 STAGES = {

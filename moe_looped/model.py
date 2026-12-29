@@ -124,12 +124,27 @@ class MoEBlock(nn.Module):
         top_p, top_i = probs.max(-1)
         onehot = F.one_hot(top_i, num_classes=self.config.num_experts).to(probs.dtype)
         balance = (probs.mean(0) * onehot.mean(0) * self.config.num_experts).sum()
-        out = self.shared(flat)
-        for i, expert in enumerate(self.experts):
-            idx = (top_i == i).nonzero(as_tuple=True)[0]
-            if idx.numel():
-                y = expert(flat[idx]) * top_p[idx].to(flat.dtype).unsqueeze(-1)
-                out = out.index_add(0, idx, y.to(out.dtype))
+        shared = self.shared(flat)
+        if flat.is_cuda and flat.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+            order = top_i.argsort()
+            load = torch.bincount(top_i, minlength=self.config.num_experts)
+            offsets = load.cumsum(0, dtype=torch.int32)
+            x_sorted = flat[order]
+            w_up = torch.stack([m.up.weight for m in self.experts]).to(flat.dtype)
+            w_down = torch.stack([m.down.weight for m in self.experts]).to(flat.dtype)
+            y = F.gelu(F.grouped_mm(x_sorted, w_up.mT, offs=offsets))
+            y = F.grouped_mm(y, w_down.mT, offs=offsets)
+            y = y * top_p[order].to(y.dtype).unsqueeze(-1)
+            routed = torch.empty_like(y)
+            routed[order] = y
+            out = shared + routed
+        else:
+            out = shared
+            for i, expert in enumerate(self.experts):
+                idx = (top_i == i).nonzero(as_tuple=True)[0]
+                if idx.numel():
+                    y = expert(flat[idx]) * top_p[idx].to(flat.dtype).unsqueeze(-1)
+                    out = out.index_add(0, idx, y.to(out.dtype))
         return out.view(b, t, c), balance
 
     def forward(self, x, cos, sin):
